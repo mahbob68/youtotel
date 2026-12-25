@@ -1,0 +1,24 @@
+{
+  "hashtags_to_search": [
+    "#طنز",
+    "#کلیپ",
+    "#خنده_دار",
+    "#بامزه",
+    "#فان"
+  ],
+  "post_hashtags": "#طنز #کلیپ #خنده_دار #بامزه #فان",
+  "channel_footer": "",
+  "max_videos_per_run": 5,
+  "per_tag_check_limit": 15,
+  "max_duration_sec": 180,
+  "max_video_mb": 48,
+  "min_post_delay": 15,
+  "max_post_delay": 30,
+  "remove_terms": [
+    "#shorts",
+    "#short",
+    "#youtubeshorts",
+    "#viral",
+    "#trending"
+  ]
+}
