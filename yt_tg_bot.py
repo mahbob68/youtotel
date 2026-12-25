@@ -103,7 +103,7 @@ def prepare_yt_cookies(raw_text: str, out_path: Path) -> Path | None:
 
     valid_rows = sum(
         1 for ln in normalized_lines
-        if not ln.startswith("#") and len(ln.split("\t")) >= 7
+        if (not ln.startswith("#") or ln.startswith("#HttpOnly_")) and len(ln.split("\t")) >= 7
     )
     if valid_rows == 0:
         log_out("[WARN] متن YT_COOKIES_TXT معتبر نیست؛ ادامه بدون کوکی.")
@@ -122,13 +122,11 @@ def build_telegram_caption(
 ) -> str:
     text = (raw_title or "").strip()
 
-    # حذف عبارت‌های اضافه و هشتگ‌های تکراری از داخل عنوان
     for term in remove_terms or []:
         t = (term or "").strip()
         if t:
             text = re.sub(re.escape(t), "", text, flags=re.IGNORECASE)
 
-    # حذف هشتگ‌های موجود در انتها/متن عنوان اگر دقیقاً در post_hashtags هستند
     for tag in (post_hashtags or "").split():
         if tag.startswith("#"):
             text = re.sub(re.escape(tag), "", text, flags=re.IGNORECASE)
@@ -237,6 +235,23 @@ def fetch_videos_for_hashtag(
     return collected
 
 
+class _CaptureLogger:
+    """ضبط هشدارها و خطاهای yt-dlp برای عیب‌یابی دقیق بدون شلوغ کردن لاگ"""
+
+    def __init__(self):
+        self.warnings = []
+        self.errors = []
+
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        self.warnings.append(str(msg))
+
+    def error(self, msg):
+        self.errors.append(str(msg))
+
+
 def download_video_for_telegram(
     item: dict,
     save_dir: Path,
@@ -245,6 +260,7 @@ def download_video_for_telegram(
     yt_cookie_file: Path | None,
 ) -> tuple:
     """
+    دانلود با چند استراتژی کلاینت یوتیوب برای دور زدن خطای Requested format is not available / SABR.
     خروجی: (filepath_or_None, meta_dict, reason)
     """
     vid = item["id"]
@@ -256,88 +272,114 @@ def download_video_for_telegram(
         log_out(f"[SKIP] ویدیوی {vid} طولانی است ({int(float(flat_dur))}s > {max_duration_sec}s).")
         return None, {}, "too_long"
 
-    filter_state = {"reason": "", "detail": ""}
-
-    def video_filter(info_dict, *args, **kwargs):
-        if info_dict.get("is_live") or info_dict.get("live_status") in ("is_live", "is_upcoming"):
-            filter_state["reason"] = "live"
-            return "live stream skipped"
-        dur = info_dict.get("duration")
-        if dur is not None and max_duration_sec > 0 and float(dur) > max_duration_sec:
-            filter_state["reason"] = "too_long"
-            filter_state["detail"] = f"{int(float(dur))}s"
-            return f"duration {int(float(dur))}s exceeds {max_duration_sec}s"
-        return None
-
-    dl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noprogress": True,
-        "noplaylist": True,
-        "format": (
-            f"bv*[vcodec^=avc1][height<=1080][filesize<{int(safe_mb - 3)}M]+ba[acodec^=mp4a]/"
-            f"bv*[vcodec^=avc1][height<=720]+ba[acodec^=mp4a]/"
-            f"b[ext=mp4][height<=720]/b[ext=mp4]/bv*+ba/b"
-        ),
-        "merge_output_format": "mp4",
-        "outtmpl": str(save_dir / f"yt_{vid}.%(ext)s"),
-        "max_filesize": max_bytes,
-        "match_filter": video_filter,
-    }
+    # تعریف استراتژی‌های کلاینت یوتیوب (از پایدارترین برای گیت‌هاب اکشنز)
+    strategies = []
     if yt_cookie_file and yt_cookie_file.exists():
-        dl_opts["cookiefile"] = str(yt_cookie_file)
+        strategies.append(("cookie+default", True, None))
+        strategies.append(("cookie+tv_safari", True, ["tv", "web_safari", "mweb"]))
+    strategies.append(("nocookie+android_vr", False, ["android_vr", "tv", "web_safari"]))
 
-    try:
-        with yt_dlp.YoutubeDL(dl_opts) as ydl:
-            vinfo = ydl.extract_info(item["url"], download=True)
+    last_err = ""
+    last_warnings = []
 
-        if filter_state["reason"] == "too_long":
-            log_out(f"[SKIP] ویدیوی {vid} طولانی بود ({filter_state['detail']} > {max_duration_sec}s)؛ دانلود نشد.")
-            return None, {}, "too_long"
-        if filter_state["reason"] == "live":
-            return None, {}, "live"
-
-        fpath = None
-        if isinstance(vinfo, dict):
-            req_dls = vinfo.get("requested_downloads") or []
-            if req_dls and isinstance(req_dls[0], dict):
-                cand = req_dls[0].get("filepath")
-                if cand and os.path.exists(cand):
-                    fpath = Path(cand)
-
-        if not fpath:
-            for p in save_dir.glob(f"yt_{vid}.*"):
-                if p.suffix.lower() not in (".part", ".ytdl"):
-                    fpath = p
-                    break
-
-        if not fpath or not fpath.exists():
-            log_out(f"[WARN] فایل ویدیو برای {vid} ساخته نشد (احتمالاً حجم بالای {safe_mb}MB).")
-            return None, {}, "too_large"
-
-        fsize = fpath.stat().st_size
-        if fsize < 10000:
-            fpath.unlink(missing_ok=True)
-            return None, {}, "too_small"
-
-        if fsize > max_bytes:
-            log_out(f"[SKIP] حجم فایل {vid} زیاد است ({round(fsize / (1024 * 1024), 2)} MB > {safe_mb} MB).")
-            fpath.unlink(missing_ok=True)
-            return None, {}, "too_large"
-
-        meta = {
-            "title": str((vinfo or {}).get("title") or "").strip() or item["title"],
-            "duration": int(float((vinfo or {}).get("duration") or 0)) or None,
-            "width": int((vinfo or {}).get("width") or 0) or None,
-            "height": int((vinfo or {}).get("height") or 0) or None,
-        }
-        return fpath, meta, "ok"
-
-    except Exception as e:
-        log_out(f"[WARN] خطا در دانلود {vid}: {e}")
+    for strat_name, use_cookie, clients in strategies:
         for p in save_dir.glob(f"yt_{vid}.*"):
             p.unlink(missing_ok=True)
-        return None, {}, "error"
+
+        filter_state = {"reason": "", "detail": ""}
+        logger = _CaptureLogger()
+
+        def video_filter(info_dict, *args, **kwargs):
+            if info_dict.get("is_live") or info_dict.get("live_status") in ("is_live", "is_upcoming"):
+                filter_state["reason"] = "live"
+                return "live stream skipped"
+            dur = info_dict.get("duration")
+            if dur is not None and max_duration_sec > 0 and float(dur) > max_duration_sec:
+                filter_state["reason"] = "too_long"
+                filter_state["detail"] = f"{int(float(dur))}s"
+                return f"duration {int(float(dur))}s exceeds {max_duration_sec}s"
+            return None
+
+        dl_opts = {
+            "quiet": True,
+            "noprogress": True,
+            "noplaylist": True,
+            "logger": logger,
+            # فرمت منعطف تا در هر حالتی (MP4/HLS/VP9) بهترین کیفیت زیر 1080p دانلود شود
+            "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best",
+            "format_sort": ["vcodec:h264", "acodec:aac", "ext:mp4:m4a", "res:720", f"filesize:{int(safe_mb)}M"],
+            "merge_output_format": "mp4",
+            "outtmpl": str(save_dir / f"yt_{vid}.%(ext)s"),
+            "max_filesize": max_bytes,
+            "match_filter": video_filter,
+            "remote_components": ["ejs:github"],
+        }
+        if use_cookie and yt_cookie_file and yt_cookie_file.exists():
+            dl_opts["cookiefile"] = str(yt_cookie_file)
+        if clients:
+            dl_opts["extractor_args"] = {"youtube": {"player_client": clients}}
+
+        try:
+            with yt_dlp.YoutubeDL(dl_opts) as ydl:
+                vinfo = ydl.extract_info(item["url"], download=True)
+
+            if filter_state["reason"] == "too_long":
+                log_out(f"[SKIP] ویدیوی {vid} طولانی بود ({filter_state['detail']} > {max_duration_sec}s)؛ دانلود نشد.")
+                return None, {}, "too_long"
+            if filter_state["reason"] == "live":
+                return None, {}, "live"
+
+            fpath = None
+            if isinstance(vinfo, dict):
+                req_dls = vinfo.get("requested_downloads") or []
+                if req_dls and isinstance(req_dls[0], dict):
+                    cand = req_dls[0].get("filepath")
+                    if cand and os.path.exists(cand):
+                        fpath = Path(cand)
+
+            if not fpath:
+                for p in save_dir.glob(f"yt_{vid}.*"):
+                    if p.suffix.lower() not in (".part", ".ytdl"):
+                        fpath = p
+                        break
+
+            if not fpath or not fpath.exists():
+                log_out(f"[WARN] فایل ویدیو برای {vid} ساخته نشد (احتمالاً حجم بالای {safe_mb}MB).")
+                return None, {}, "too_large"
+
+            fsize = fpath.stat().st_size
+            if fsize < 10000:
+                fpath.unlink(missing_ok=True)
+                return None, {}, "too_small"
+
+            if fsize > max_bytes:
+                log_out(f"[SKIP] حجم فایل {vid} زیاد است ({round(fsize / (1024 * 1024), 2)} MB > {safe_mb} MB).")
+                fpath.unlink(missing_ok=True)
+                return None, {}, "too_large"
+
+            meta = {
+                "title": str((vinfo or {}).get("title") or "").strip() or item["title"],
+                "duration": int(float((vinfo or {}).get("duration") or 0)) or None,
+                "width": int((vinfo or {}).get("width") or 0) or None,
+                "height": int((vinfo or {}).get("height") or 0) or None,
+            }
+            return fpath, meta, "ok"
+
+        except Exception as e:
+            last_err = f"[{strat_name}] {e}"
+            last_warnings = logger.warnings[-2:]
+            for p in save_dir.glob(f"yt_{vid}.*"):
+                p.unlink(missing_ok=True)
+            err_low = str(e).lower()
+            # اگر خطا از نوع فرمت یا سشن بود، استراتژی بعدی را امتحان کن
+            if any(k in err_low for k in ("requested format", "sabr", "sign in", "bot", "403", "unavailable")):
+                continue
+            break
+
+    log_out(f"[WARN] دانلود {vid} با همه روش‌ها ناموفق بود: {last_err}")
+    for w in last_warnings:
+        log_out(f"   [YT-WARN] {w[:220]}")
+    return None, {}, "format_error" if "requested format" in last_err.lower() else "error"
 
 
 # ======================= ۲. ارسال ویدیو به کانال تلگرام =======================
@@ -349,7 +391,6 @@ def send_video_to_telegram(
     caption: str,
     meta: dict,
 ) -> tuple:
-    """خروجی: (ok_bool, detail_str)"""
     api_url = f"https://api.telegram.org/bot{bot_token}/sendVideo"
     size_mb = round(video_path.stat().st_size / (1024 * 1024), 2)
     log_out(f"[TG] در حال ارسال ویدیو ({size_mb} MB) به کانال {chat_id} ...")
@@ -440,13 +481,14 @@ def main() -> None:
     log_out(f"[START] شروع جستجو در یوتیوب برای هشتگ‌ها: {' '.join(tags)} (سقف ارسال: {max_per_run})")
 
     total_sent = 0
+    consecutive_format_errors = 0
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         yt_cookie_file = prepare_yt_cookies(raw_yt_cookies, tmp_dir / "yt_cookies.txt")
         if not yt_cookie_file:
             log_out("[INFO] کوکی یوتیوب تنظیم نشده است؛ ادامه بدون کوکی...")
 
-        # دریافت نوبتی از همه هشتگ‌ها برای تنوع موضوعی در هر اجرا
         random.shuffle(tags)
         tag_queues = []
         for tag in tags:
@@ -454,7 +496,6 @@ def main() -> None:
             if items:
                 tag_queues.append(items)
 
-        # ادغام نوبتی (Round-Robin) تا از هر هشتگ به نسبت مساوی انتخاب شود
         candidates = []
         seen_batch = set()
         while any(tag_queues):
@@ -488,9 +529,18 @@ def main() -> None:
                     ids_list = append_unique(ids_list, vkey)
                     sent_ids.add(vkey)
                     save_json(HISTORY_FILE, {"video_ids": ids_list, "hashes": hashes_list})
+                elif reason == "format_error":
+                    consecutive_format_errors += 1
+                    if consecutive_format_errors >= 6 and total_sent == 0:
+                        log_out(
+                            "[ERR] ۶ خطای متوالی فرمت یوتیوب! احتمالاً کوکی یوتیوب (YT_COOKIES_TXT) منقضی شده "
+                            "یا نیاز به کوکی تازه است؛ توقف زودهنگام نوبت."
+                        )
+                        break
                 continue
 
-            # کنترل تکراری نبودن فایل با SHA-256 (حتی اگر با آیدی یوتیوب متفاوت آپلود شده باشد)
+            consecutive_format_errors = 0
+
             vhash = file_sha256(video_path)
             if vhash in sent_hashes:
                 log_out(f"[SKIP] ویدیوی {vid} تکراری است (فایل دقیقاً مشابه قبلاً ارسال شده)؛ رد شد.")
@@ -522,7 +572,6 @@ def main() -> None:
                     log_out(f"[WAIT] مکث {delay} ثانیه تا ارسال بعدی...")
                     time.sleep(delay)
             else:
-                # اگر خطای احراز هویت یا دسترسی کانال بود، ادامه نده
                 if detail.startswith(("HTTP 401", "HTTP 403")):
                     log_out("[ERR] توکن ربات یا دسترسی ادمین در کانال نامعتبر است؛ توقف اجرا.")
                     sys.exit(1)
