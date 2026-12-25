@@ -1,8 +1,6 @@
 name: YouTube Hashtags to Telegram Channel
 
 on:
-  schedule:
-    - cron: '0 */1 * * *'   # اجرای خودکار هر ۳ ساعت یک بار
   workflow_dispatch:
     inputs:
       tag:
