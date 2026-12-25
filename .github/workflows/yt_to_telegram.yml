@@ -34,9 +34,12 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Set up Deno (JS runtime for yt-dlp)
+        uses: denoland/setup-deno@v2
+
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip yt-dlp requests
+          python -m pip install --upgrade pip "yt-dlp[default]" requests
           command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ffmpeg)
 
       - name: Run YouTube to Telegram Bot
